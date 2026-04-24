@@ -1,64 +1,37 @@
 # Milestone 2 Report: Hybrid DynamicPGM + LIPP
 
-## Scope
-
-This report covers the Milestone 2 requirement from the README: compare `DynamicPGM`, `LIPP`, and the naive `HYBRID` implementation on the Facebook dataset under the two mixed workloads:
+This report compares `DynamicPGM`, `LIPP`, and the naive `HYBRID` implementation on the Facebook dataset under the two mixed workloads:
 
 - `10% insert / 90% lookup`
 - `90% insert / 10% lookup`
 
-The reported value for each bar is the average throughput across 3 runs within one session (`-r 3`), following the project instructions.
+The reported value for each bar is the average throughput across 3 runs within one session (`-r 3`).
 
-## Hybrid Design
-
-The Milestone 2 hybrid is a naive synchronous design:
-
-- bulk-load the initial data into `LIPP`
-- send new inserts into a small `DynamicPGM` buffer
-- on lookup, check `DynamicPGM` first, then `LIPP`
-- when the `DynamicPGM` buffer reaches a threshold, flush its keys into `LIPP`
-
-This implementation is intentionally simple and correctness-first. It does not attempt asynchronous migration yet.
-
-## DynamicPGM Hyperparameter Check
-
-I verified the Facebook mixed-workload CSVs directly to make sure the selected `DynamicPGM` configuration is actually the best one, rather than assuming the summary script got lucky.
-
-- For `10% insert`, the best `DynamicPGM` row is `BinarySearch, 64`
-- For `90% insert`, the best `DynamicPGM` row is also `BinarySearch, 64`
-
-This matches the current `analysis_results/task2_summary.csv`.
-
+Inside the `HYBRID` implementation, the `DynamicPGM` buffer uses `BranchingBinarySearch` with error bound `64`.
 ## Best Results on Facebook
 
 ### Mixed Workload: 10% Insert / 90% Lookup
 
 | Index | Avg throughput (Mops/s) | Index size (bytes) | Selected config |
 | --- | ---: | ---: | --- |
-| DynamicPGM | 1.0093 | 1,705,226,028 | `BinarySearch, 64` |
-| LIPP | 13.8184 | 12,700,946,864 | default |
-| HYBRID | 2.1424 | 12,700,939,900 | `BinarySearch, e64_flush_bps10` |
+| DynamicPGM | 0.9013 | 1,705,226,028 | `BinarySearch, 64` |
+| LIPP | 11.9811 | 12,700,946,864 | default |
+| HYBRID | 2.0569 | 12,687,700,704 | `BinarySearch, e64_flush_bps100` (1%, best) |
+| HYBRID | 2.0242 | 12,687,700,704 | `BinarySearch, e64_flush_bps500` (5%) |
+| HYBRID | 1.9634 | 12,687,700,704 | `BinarySearch, e64_flush_bps1000` (10%) |
 
 ### Mixed Workload: 90% Insert / 10% Lookup
 
 | Index | Avg throughput (Mops/s) | Index size (bytes) | Selected config |
 | --- | ---: | ---: | --- |
-| DynamicPGM | 3.2990 | 1,705,154,448 | `BinarySearch, 64` |
-| LIPP | 1.8251 | 12,656,662,928 | default |
-| HYBRID | 2.4739 | 12,604,035,736 | `BinarySearch, e64_flush_bps100` |
+| DynamicPGM | 3.0571 | 1,702,518,268 | `BinarySearch, 128` |
+| LIPP | 2.0118 | 12,656,662,928 | default |
+| HYBRID | 2.4436 | 12,604,035,736 | `BinarySearch, e64_flush_bps100` (1%) |
+| HYBRID | 4.0163 | 12,538,258,780 | `BinarySearch, e64_flush_bps500` (5%, best) |
+| HYBRID | 4.0154 | 12,538,258,780 | `BinarySearch, e64_flush_bps1000` (10%) |
 
 ## Plots
 
-The task 2 analysis script writes the Facebook-only summary to:
-
-- [task2_summary.csv](/scratch/gpfs/MENGDIW/yl5928/COS568/final/COS568-LI-SP26/analysis_results/task2_summary.csv)
-
-and the current plot files to:
-
-- [task2_fb_10_insert_throughput.png](/scratch/gpfs/MENGDIW/yl5928/COS568/final/COS568-LI-SP26/analysis_results/task2_fb_10_insert_throughput.png)
-- [task2_fb_10_insert_index_size.png](/scratch/gpfs/MENGDIW/yl5928/COS568/final/COS568-LI-SP26/analysis_results/task2_fb_10_insert_index_size.png)
-- [task2_fb_90_insert_throughput.png](/scratch/gpfs/MENGDIW/yl5928/COS568/final/COS568-LI-SP26/analysis_results/task2_fb_90_insert_throughput.png)
-- [task2_fb_90_insert_index_size.png](/scratch/gpfs/MENGDIW/yl5928/COS568/final/COS568-LI-SP26/analysis_results/task2_fb_90_insert_index_size.png)
 
 ### 10% Insert Throughput
 
@@ -78,29 +51,10 @@ and the current plot files to:
 
 ## Discussion
 
-For the lookup-heavy workload, `LIPP` is clearly the strongest baseline. Its precise-position lookup design performs much better than both `DynamicPGM` and the naive hybrid, which still pays for checking two structures and periodically flushing keys from `DynamicPGM` into `LIPP`.
+For the lookup-heavy workload, `LIPP` is clearly the strongest baseline. Its precise-position lookup design performs much better than both `DynamicPGM` and the naive hybrid. Among the three hybrid settings, the best threshold is `1%`, but it still trails `LIPP` by a large margin. This suggests that for Facebook's lookup-dominant mixed workload, the extra work of maintaining two structures and synchronously migrating keys dominates any benefit from routing fresh inserts through `DynamicPGM`.
 
-For the insert-heavy workload, `DynamicPGM` becomes the best of the three. That is consistent with its stronger amortized insertion behavior. The naive hybrid improves over `LIPP`, but it still does not beat `DynamicPGM`, because the synchronous flush cost remains visible in the mixed-throughput number.
+For the insert-heavy workload, the best hybrid threshold is `5%`, with average throughput `4.0163` Mops/s, which is higher than both `DynamicPGM` (`3.0571`) and `LIPP` (`2.0118`). The `10%` threshold is nearly identical, while `1%` is clearly too aggressive. That pattern is intuitive: in an insertion-heavy setting, flushing too often hurts throughput, while giving the `DynamicPGM` buffer a bit more room preserves its insertion advantage before paying the migration cost.
 
-The hybrid is therefore functional but not yet competitive with the best baseline for each workload. That is acceptable for Milestone 2, since this stage only requires a correct naive implementation and comparison against the baselines.
+The index-size results show a very different tradeoff. `DynamicPGM` is much more compact than the other approaches, at about `1.7 GB`, while `LIPP` is around `12.6-12.7 GB` on Facebook for these workloads. The hybrid stays much closer to `LIPP` than to `DynamicPGM`, because most of the data still lives in the `LIPP` base index and only a relatively small recent buffer is held in `DynamicPGM`. In the lookup-heavy workload, all three hybrid thresholds have essentially the same size, which means the buffer remains small compared with the full index. In the insert-heavy workload, the `5%` and `10%` thresholds give a slightly smaller total size than plain `LIPP`, since more keys remain temporarily in the cheaper `DynamicPGM` buffer before being migrated.
 
-## Reproducibility
-
-Benchmark command used for Facebook only:
-
-```bash
-conda activate cos568
-./scripts/build_benchmark.sh
-
-for INDEX in DynamicPGM LIPP HYBRID; do
-  build/benchmark ./data/fb_100M_public_uint64 \
-    ./data/fb_100M_public_uint64_ops_2M_0.000000rq_0.500000nl_0.100000i_0m_mix \
-    --through --csv --only "$INDEX" -r 3
-
-  build/benchmark ./data/fb_100M_public_uint64 \
-    ./data/fb_100M_public_uint64_ops_2M_0.000000rq_0.500000nl_0.900000i_0m_mix \
-    --through --csv --only "$INDEX" -r 3
-done
-
-python3 scripts/analysis_task2.py
-```
+So the naive hybrid is still not the best choice for the lookup-heavy workload, but on this Facebook insert-heavy workload it does outperform the baselines. 

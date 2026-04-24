@@ -6,9 +6,9 @@
 
 template <typename Searcher, size_t pgm_error>
 static void run_hybrid_threshold_sweep(tli::Benchmark<uint64_t>& benchmark) {
-  benchmark.template Run<HybridPGMLIPP<uint64_t, Searcher, pgm_error>>({10});
-  benchmark.template Run<HybridPGMLIPP<uint64_t, Searcher, pgm_error>>({50});
   benchmark.template Run<HybridPGMLIPP<uint64_t, Searcher, pgm_error>>({100});
+  benchmark.template Run<HybridPGMLIPP<uint64_t, Searcher, pgm_error>>({500});
+  benchmark.template Run<HybridPGMLIPP<uint64_t, Searcher, pgm_error>>({1000});
 }
 
 template <typename Searcher>

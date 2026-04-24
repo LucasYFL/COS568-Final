@@ -29,8 +29,9 @@ do
     done
 done
 
-shopt -s nullglob
-for FILE in ./results/*_0.100000i_0m_mix_results_table.csv ./results/*_0.900000i_0m_mix_results_table.csv
+for FILE in \
+    ./results/fb_100M_public_uint64_ops_2M_0.000000rq_0.500000nl_0.100000i_0m_mix_results_table.csv \
+    ./results/fb_100M_public_uint64_ops_2M_0.000000rq_0.500000nl_0.900000i_0m_mix_results_table.csv
 do
     if head -n 1 "$FILE" | grep -q "index_name"; then
         sed -i '1d' "$FILE"

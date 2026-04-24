@@ -2,7 +2,6 @@
 
 import os
 
-import matplotlib.pyplot as plt
 import pandas as pd
 
 
@@ -29,7 +28,7 @@ def best_row(frame: pd.DataFrame, index_name: str):
     return rows.loc[rows["avg_mixed_throughput_mops"].idxmax()]
 
 
-def load_summary() -> pd.DataFrame:
+def load_results() -> pd.DataFrame:
     records = []
     for dataset_label, dataset in DATASETS.items():
         for workload_label, ratio_token in WORKLOADS.items():
@@ -42,28 +41,55 @@ def load_summary() -> pd.DataFrame:
                 continue
 
             frame = pd.read_csv(filename)
+            throughput_cols = [
+                "mixed_throughput_mops1",
+                "mixed_throughput_mops2",
+                "mixed_throughput_mops3",
+            ]
+            frame = frame.copy()
+            frame["avg_mixed_throughput_mops"] = frame[throughput_cols].mean(axis=1)
             for index_name in INDEXES:
-                row = best_row(frame, index_name)
-                if row is None:
+                rows = frame[frame["index_name"] == index_name]
+                if rows.empty:
                     continue
-                records.append(
-                    {
-                        "dataset": dataset_label,
-                        "workload": workload_label,
-                        "index_name": index_name,
-                        "avg_mixed_throughput_mops": row["avg_mixed_throughput_mops"],
-                        "index_size_bytes": row["index_size_bytes"],
-                        "search_method": row.get("search_method", ""),
-                        "value": row.get("value", ""),
-                    }
-                )
+                for _, row in rows.iterrows():
+                    records.append(
+                        {
+                            "dataset": dataset_label,
+                            "workload": workload_label,
+                            "index_name": index_name,
+                            "avg_mixed_throughput_mops": row["avg_mixed_throughput_mops"],
+                            "index_size_bytes": row["index_size_bytes"],
+                            "search_method": row.get("search_method", ""),
+                            "value": row.get("value", ""),
+                        }
+                    )
 
+    return pd.DataFrame.from_records(records)
+
+
+def load_summary(results: pd.DataFrame) -> pd.DataFrame:
+    records = []
+    for dataset_label in DATASETS:
+        for workload_label in WORKLOADS:
+            for index_name in INDEXES:
+                rows = results[
+                    (results["dataset"] == dataset_label)
+                    & (results["workload"] == workload_label)
+                    & (results["index_name"] == index_name)
+                ]
+                if rows.empty:
+                    continue
+                row = rows.loc[rows["avg_mixed_throughput_mops"].idxmax()]
+                records.append(row.to_dict())
     return pd.DataFrame.from_records(records)
 
 
 def plot_metric_for_workload(
     summary: pd.DataFrame, workload: str, metric: str, ylabel: str, output: str
 ) -> None:
+    import matplotlib.pyplot as plt
+
     fig, ax = plt.subplots(figsize=(5, 4))
     colors = ["#3178b7", "#59a14f", "#e15759"]
     subset = summary[(summary["workload"] == workload) & (summary["dataset"] == "fb")]
@@ -85,33 +111,49 @@ def plot_metric_for_workload(
 
 def main() -> None:
     os.makedirs("analysis_results", exist_ok=True)
-    summary = load_summary()
+    results = load_results()
+    if results.empty:
+        raise SystemExit("No task 2 results found.")
+
+    summary = load_summary(results)
     if summary.empty:
         raise SystemExit("No task 2 results found.")
+
+    results_path = "analysis_results/task2_all_results.csv"
+    results.to_csv(results_path, index=False)
+    print(f"Wrote {results_path}")
 
     summary_path = "analysis_results/task2_summary.csv"
     summary.to_csv(summary_path, index=False)
     print(f"Wrote {summary_path}")
+
+    hybrid_path = "analysis_results/task2_hybrid_thresholds.csv"
+    results[results["index_name"] == "HYBRID"].to_csv(hybrid_path, index=False)
+    print(f"Wrote {hybrid_path}")
 
     workload_slug = {
         "10% insert": "10_insert",
         "90% insert": "90_insert",
     }
     for workload, slug in workload_slug.items():
-        plot_metric_for_workload(
-            summary,
-            workload,
-            "avg_mixed_throughput_mops",
-            "Throughput (Mops/s)",
-            f"analysis_results/task2_fb_{slug}_throughput.png",
-        )
-        plot_metric_for_workload(
-            summary,
-            workload,
-            "index_size_bytes",
-            "Index size (bytes)",
-            f"analysis_results/task2_fb_{slug}_index_size.png",
-        )
+        try:
+            plot_metric_for_workload(
+                summary,
+                workload,
+                "avg_mixed_throughput_mops",
+                "Throughput (Mops/s)",
+                f"analysis_results/task2_fb_{slug}_throughput.png",
+            )
+            plot_metric_for_workload(
+                summary,
+                workload,
+                "index_size_bytes",
+                "Index size (bytes)",
+                f"analysis_results/task2_fb_{slug}_index_size.png",
+            )
+        except ModuleNotFoundError as exc:
+            print(f"Skipping plot generation because a plotting dependency is missing: {exc}")
+            break
 
 
 if __name__ == "__main__":

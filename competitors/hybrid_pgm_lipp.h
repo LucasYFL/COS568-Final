@@ -128,7 +128,7 @@ class HybridPGMLIPP : public Competitor<KeyType, SearchClass> {
 
   LIPP<KeyType, uint64_t> lipp_;
   DynamicPGMType pgm_;
-  size_t flush_bps_ = 50;
+  size_t flush_bps_ = 500;
   size_t flush_threshold_ = 1;
   size_t pending_count_ = 0;
   size_t total_count_ = 0;
