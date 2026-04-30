@@ -33,6 +33,7 @@ set(BENCH_SOURCES
     "benchmarks/benchmark_dynamic_pgm.cc"
     "benchmarks/benchmark_pgm.cc"
     "benchmarks/benchmark_hybrid_pgm_lipp.cc"
+    "benchmarks/benchmark_hybrid_pgm_lipp_m3.cc"
     "benchmarks/benchmark_lipp.cc"
     "benchmarks/benchmark_btree.cc")
 

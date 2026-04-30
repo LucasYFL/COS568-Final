@@ -48,4 +48,4 @@ else
     exit 1
 fi
 
-echo "Minimal benchmark binary is ready for DynamicPGM, B+Tree, LIPP and HYBRID benchmarking!"
+echo "Minimal benchmark binary is ready for DynamicPGM, B+Tree, LIPP, HYBRID, and HYBRID_M3 benchmarking!"
