@@ -5,9 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <optional>
 #include <string>
-#include <utility>
+#include <type_traits>
 #include <vector>
 
 #include "../util.h"
@@ -16,30 +15,190 @@
 #include "pgm_index.hpp"
 #include "pgm_index_dynamic.hpp"
 
-template <class KeyType, class SearchClass, size_t pgm_error>
-class HybridPGMLIPPM3 : public Competitor<KeyType, SearchClass> {
+namespace hybrid_m3 {
+
+enum class AttemptMode {
+  kLazyFlush,
+  kBloomGate,
+  kBloomGateChecked,
+  kAdaptiveBloomGate,
+  kLippFirstBloomGate,
+  kBenchmarkConsumedBloomGate,
+  kDualBloomBaseGate,
+};
+
+inline size_t positive_param(const std::vector<int>& params, size_t idx,
+                             size_t fallback) {
+  if (idx < params.size() && params[idx] > 0) {
+    return static_cast<size_t>(params[idx]);
+  }
+  return fallback;
+}
+
+inline uint64_t mix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+inline void consume_result(size_t value) {
+  static volatile size_t result_sink = 0;
+  result_sink += value;
+}
+
+inline uint64_t fast_mix64(uint64_t x) {
+  x ^= x >> 32;
+  x *= 0xd6e8feb86659fd93ULL;
+  x ^= x >> 32;
+  return x;
+}
+
+// Attempt 2/3 helper: this is only a membership hint for the DPGM delta.
+// The source of truth remains DPGM + LIPP; false positives are checked in DPGM,
+// and false negatives are avoided by inserting every pending key into the filter.
+template <class KeyType>
+class PendingBloomFilter {
  public:
-  explicit HybridPGMLIPPM3(const std::vector<int>& params) {
-    // Milestone 3 strategy parameters:
-    // [strategy, flush_bps, drain_quota, lipp_first, delta_bloom_bits,
-    //  global_bloom_bits].
-    if (!params.empty()) {
-      strategy_ = parse_strategy(params[0]);
+  void reset(size_t log2_bits, size_t hash_count = 2) {
+    log2_bits_ = std::max<size_t>(12, std::min<size_t>(log2_bits, 31));
+    hash_count_ = std::max<size_t>(1, std::min<size_t>(hash_count, 4));
+    const size_t bit_count = size_t{1} << log2_bits_;
+    bit_mask_ = bit_count - 1;
+    bits_.assign((bit_count + 63) >> 6, 0);
+  }
+
+  void add(const KeyType& key) {
+    const uint64_t h1 = mix64(static_cast<uint64_t>(key));
+    const uint64_t h2 = mix64(h1) | 1ULL;
+    uint64_t h = h1;
+    for (size_t i = 0; i < hash_count_; ++i) {
+      set_bit(h & bit_mask_);
+      h += h2;
     }
-    if (params.size() > 1 && params[1] > 0) {
-      flush_bps_ = static_cast<size_t>(params[1]);
+  }
+
+  bool possibly_contains(const KeyType& key) const {
+    if (bits_.empty()) {
+      return true;
     }
-    if (params.size() > 2 && params[2] > 0) {
-      drain_quota_ = static_cast<size_t>(params[2]);
+    const uint64_t h1 = mix64(static_cast<uint64_t>(key));
+    const uint64_t h2 = mix64(h1) | 1ULL;
+    uint64_t h = h1;
+    for (size_t i = 0; i < hash_count_; ++i) {
+      if (!test_bit(h & bit_mask_)) {
+        return false;
+      }
+      h += h2;
     }
-    if (params.size() > 3) {
-      lipp_first_lookup_ = params[3] != 0;
+    return true;
+  }
+
+  size_t size_in_bytes() const { return bits_.size() * sizeof(uint64_t); }
+
+  size_t log2_bits() const { return log2_bits_; }
+
+  size_t hash_count() const { return hash_count_; }
+
+ private:
+  void set_bit(size_t pos) {
+    bits_[pos >> 6] |= uint64_t{1} << (pos & 63);
+  }
+
+  bool test_bit(size_t pos) const {
+    return (bits_[pos >> 6] & (uint64_t{1} << (pos & 63))) != 0;
+  }
+
+  std::vector<uint64_t> bits_;
+  size_t bit_mask_ = 0;
+  size_t log2_bits_ = 0;
+  size_t hash_count_ = 2;
+};
+
+// Attempt 7/8 helper: same Bloom-gate semantics as PendingBloomFilter, but it
+// derives all bit positions from one cheaper mix. This is intentionally kept as
+// a separate attempt so the original Bloom measurements remain comparable.
+template <class KeyType>
+class FastPendingBloomFilter {
+ public:
+  void reset(size_t log2_bits, size_t hash_count = 2) {
+    log2_bits_ = std::max<size_t>(12, std::min<size_t>(log2_bits, 31));
+    hash_count_ = std::max<size_t>(1, std::min<size_t>(hash_count, 4));
+    const size_t bit_count = size_t{1} << log2_bits_;
+    bit_mask_ = bit_count - 1;
+    bits_.assign((bit_count + 63) >> 6, 0);
+  }
+
+  void add(const KeyType& key) {
+    const uint64_t h1 = fast_mix64(static_cast<uint64_t>(key));
+    const uint64_t h2 = (((h1 >> 29) | (h1 << 35)) ^
+                         0x9e3779b97f4a7c15ULL) |
+                        1ULL;
+    uint64_t h = h1;
+    for (size_t i = 0; i < hash_count_; ++i) {
+      set_bit(h & bit_mask_);
+      h += h2;
     }
-    if (params.size() > 4 && params[4] > 0) {
-      bloom_bits_per_key_ = static_cast<size_t>(params[4]);
+  }
+
+  bool possibly_contains(const KeyType& key) const {
+    if (bits_.empty()) {
+      return true;
     }
-    if (params.size() > 5 && params[5] > 0) {
-      global_bloom_bits_per_key_ = static_cast<size_t>(params[5]);
+    const uint64_t h1 = fast_mix64(static_cast<uint64_t>(key));
+    const uint64_t h2 = (((h1 >> 29) | (h1 << 35)) ^
+                         0x9e3779b97f4a7c15ULL) |
+                        1ULL;
+    uint64_t h = h1;
+    for (size_t i = 0; i < hash_count_; ++i) {
+      if (!test_bit(h & bit_mask_)) {
+        return false;
+      }
+      h += h2;
+    }
+    return true;
+  }
+
+  size_t size_in_bytes() const { return bits_.size() * sizeof(uint64_t); }
+
+  size_t log2_bits() const { return log2_bits_; }
+
+  size_t hash_count() const { return hash_count_; }
+
+ private:
+  void set_bit(size_t pos) {
+    bits_[pos >> 6] |= uint64_t{1} << (pos & 63);
+  }
+
+  bool test_bit(size_t pos) const {
+    return (bits_[pos >> 6] & (uint64_t{1} << (pos & 63))) != 0;
+  }
+
+  std::vector<uint64_t> bits_;
+  size_t bit_mask_ = 0;
+  size_t log2_bits_ = 0;
+  size_t hash_count_ = 2;
+};
+
+}  // namespace hybrid_m3
+
+template <class KeyType, class SearchClass, size_t pgm_error,
+          hybrid_m3::AttemptMode mode, bool fast_bloom = false>
+class HybridPGMLIPPM3Core : public Competitor<KeyType, SearchClass> {
+ public:
+  explicit HybridPGMLIPPM3Core(const std::vector<int>& params) {
+    if constexpr (mode == hybrid_m3::AttemptMode::kAdaptiveBloomGate) {
+      read_heavy_flush_bps_ = hybrid_m3::positive_param(params, 0, 5000);
+      balanced_flush_bps_ = hybrid_m3::positive_param(params, 1, 10000);
+      insert_heavy_flush_bps_ = hybrid_m3::positive_param(params, 2, 30000);
+      bloom_log_bits_ = hybrid_m3::positive_param(params, 3, 25);
+      bloom_hashes_ = hybrid_m3::positive_param(params, 4, 2);
+    } else {
+      flush_bps_ = hybrid_m3::positive_param(params, 0, 5000);
+      bloom_log_bits_ = hybrid_m3::positive_param(params, 1, 25);
+      bloom_hashes_ = hybrid_m3::positive_param(params, 2, 2);
+      base_bloom_log_bits_ = hybrid_m3::positive_param(params, 3, 30);
+      base_bloom_hashes_ = hybrid_m3::positive_param(params, 4, 1);
     }
   }
 
@@ -52,91 +211,79 @@ class HybridPGMLIPPM3 : public Competitor<KeyType, SearchClass> {
 
     return util::timing([&] {
       lipp_.bulk_load(loading_data.data(), static_cast<int>(loading_data.size()));
-      active_pgm_ = DynamicPGMType();
-      draining_pgm_ = DynamicPGMType();
-      active_pending_count_ = 0;
-      draining_active_ = false;
-      draining_count_ = 0;
-      draining_it_.reset();
+      pgm_ = DynamicPGMType();
+      pending_count_ = 0;
       total_count_ = data.size();
-      update_flush_threshold();
-      reset_active_bloom();
-      draining_bloom_.clear();
-      reset_global_bloom(data);
+      insert_count_ = 0;
+      lookup_count_ = 0;
+      if constexpr (uses_bloom()) {
+        pending_filter_.reset(bloom_log_bits_, bloom_hashes_);
+      }
+      if constexpr (uses_base_bloom()) {
+        base_filter_.reset(base_bloom_log_bits_, base_bloom_hashes_);
+        for (const auto& item : data) {
+          base_filter_.add(item.key);
+        }
+      }
     });
   }
 
   size_t EqualityLookup(const KeyType& lookup_key, uint32_t thread_id) const {
-    if (!global_bloom_.possibly_contains(lookup_key)) {
-      return util::NOT_FOUND;
-    }
+    (void)thread_id;
+    ++lookup_count_;
 
-    if (strategy_ == Strategy::kM3ImmediateLIPPFlush) {
-      return lookup_lipp(lookup_key);
-    }
-
-    if (lipp_first_lookup_) {
-      const size_t lipp_value = lookup_lipp(lookup_key);
-      if (lipp_value != util::NOT_FOUND) {
-        return lipp_value;
+    if constexpr (mode == hybrid_m3::AttemptMode::kDualBloomBaseGate) {
+      if (should_probe_pgm(lookup_key)) {
+        auto pgm_it = pgm_.find(lookup_key);
+        if (pgm_it != pgm_.end()) {
+          return publish_result(pgm_it->value());
+        }
       }
 
-      if (strategy_ == Strategy::kM3WriteThrough) {
-        // Write-through makes LIPP authoritative, so a LIPP miss proves the key
-        // is absent and we can skip the DPGM negative lookup entirely.
-        return util::NOT_FOUND;
+      if (base_filter_.possibly_contains(lookup_key)) {
+        uint64_t value;
+        if (lipp_.find(lookup_key, value)) {
+          return publish_result(value);
+        }
+      }
+    } else if constexpr (mode == hybrid_m3::AttemptMode::kLippFirstBloomGate) {
+      uint64_t value;
+      if (lipp_.find(lookup_key, value)) {
+        return publish_result(value);
       }
 
-      const size_t active_value = lookup_pgm_with_bloom(active_pgm_, active_bloom_, lookup_key);
-      if (active_value != util::NOT_FOUND) {
-        return active_value;
+      if (should_probe_pgm(lookup_key)) {
+        auto pgm_it = pgm_.find(lookup_key);
+        if (pgm_it != pgm_.end()) {
+          return publish_result(pgm_it->value());
+        }
+      }
+    } else {
+      if (should_probe_pgm(lookup_key)) {
+        auto pgm_it = pgm_.find(lookup_key);
+        if (pgm_it != pgm_.end()) {
+          return publish_result(pgm_it->value());
+        }
       }
 
-      return draining_active_
-                 ? lookup_pgm_with_bloom(draining_pgm_, draining_bloom_, lookup_key)
-                 : util::NOT_FOUND;
-    }
-
-    const size_t active_value = lookup_pgm_with_bloom(active_pgm_, active_bloom_, lookup_key);
-    if (active_value != util::NOT_FOUND) {
-      return active_value;
-    }
-
-    if (draining_active_) {
-      const size_t draining_value =
-          lookup_pgm_with_bloom(draining_pgm_, draining_bloom_, lookup_key);
-      if (draining_value != util::NOT_FOUND) {
-        return draining_value;
+      uint64_t value;
+      if (lipp_.find(lookup_key, value)) {
+        return publish_result(value);
       }
     }
-
-    return lookup_lipp(lookup_key);
+    return publish_result(util::NOT_FOUND);
   }
 
-  uint64_t RangeQuery(const KeyType& lower_key, const KeyType& upper_key, uint32_t thread_id) const {
+  uint64_t RangeQuery(const KeyType& lower_key, const KeyType& upper_key,
+                      uint32_t thread_id) const {
+    (void)thread_id;
+    ++lookup_count_;
+
     uint64_t result = 0;
-
-    if (strategy_ == Strategy::kM3ImmediateLIPPFlush) {
-      auto lipp_it = lipp_.lower_bound(lower_key);
-      while (lipp_it != lipp_.end() && lipp_it->comp.data.key <= upper_key) {
-        result += lipp_it->comp.data.value;
-        ++lipp_it;
-      }
-      return result;
-    }
-
-    auto pgm_it = active_pgm_.lower_bound(lower_key);
-    while (pgm_it != active_pgm_.end() && pgm_it->key() <= upper_key) {
+    auto pgm_it = pgm_.lower_bound(lower_key);
+    while (pgm_it != pgm_.end() && pgm_it->key() <= upper_key) {
       result += pgm_it->value();
       ++pgm_it;
-    }
-
-    if (draining_active_) {
-      auto draining_it = draining_pgm_.lower_bound(lower_key);
-      while (draining_it != draining_pgm_.end() && draining_it->key() <= upper_key) {
-        result += draining_it->value();
-        ++draining_it;
-      }
     }
 
     auto lipp_it = lipp_.lower_bound(lower_key);
@@ -144,65 +291,41 @@ class HybridPGMLIPPM3 : public Competitor<KeyType, SearchClass> {
       result += lipp_it->comp.data.value;
       ++lipp_it;
     }
-
-    return result;
+    return publish_result(result);
   }
 
   void Insert(const KeyValue<KeyType>& data, uint32_t thread_id) {
-    ++total_count_;
-    update_flush_threshold();
-    global_bloom_.add(data.key);
-
-    if (strategy_ == Strategy::kM3ImmediateLIPPFlush) {
-      // Attempt 5: immediate migration for lookup-heavy traces. Every inserted
-      // key goes straight into LIPP, so no key is left behind and lookups can
-      // use one authoritative structure instead of paying DPGM shadow writes.
-      lipp_.insert(data.key, data.value);
-      return;
+    (void)thread_id;
+    ++insert_count_;
+    pgm_.insert(data.key, data.value);
+    if constexpr (uses_bloom()) {
+      pending_filter_.add(data.key);
     }
+    ++pending_count_;
+    ++total_count_;
 
-    active_pgm_.insert(data.key, data.value);
-    active_bloom_.add(data.key);
-    ++active_pending_count_;
-
-    switch (strategy_) {
-      case Strategy::kM3DeferredNoFlush:
-        // Attempt 1: never flush during the benchmark. This preserves DPGM's
-        // insertion advantage and keeps all new keys in the active DPGM.
-        break;
-      case Strategy::kM3WriteThrough:
-        // Attempt 2: pay LIPP's insertion cost immediately so lookup-heavy
-        // workloads can probe LIPP first and avoid an always-on DPGM miss tax.
-        lipp_.insert(data.key, data.value);
-        break;
-      case Strategy::kM3DoubleBuffer:
-        // Attempt 3: freeze a full DPGM as the draining buffer, reset the active
-        // DPGM for new inserts, and migrate a bounded number of keys per insert.
-        maybe_start_incremental_drain();
-        drain_some_to_lipp(drain_quota_);
-        break;
-      case Strategy::kM3ImmediateLIPPFlush:
-        break;
+    if (pending_count_ >= current_flush_threshold()) {
+      flush_to_lipp();
     }
   }
 
   std::string name() const { return "HYBRID_M3"; }
 
   std::size_t size() const {
-    std::size_t bytes = lipp_.index_size() + global_bloom_.size_in_bytes();
-    if (strategy_ == Strategy::kM3ImmediateLIPPFlush) {
-      return bytes;
+    size_t bytes = lipp_.index_size() + pgm_.size_in_bytes();
+    if constexpr (uses_bloom()) {
+      bytes += pending_filter_.size_in_bytes();
     }
-
-    bytes += active_pgm_.size_in_bytes() + active_bloom_.size_in_bytes();
-    if (draining_active_) {
-      bytes += draining_pgm_.size_in_bytes() + draining_bloom_.size_in_bytes();
+    if constexpr (uses_base_bloom()) {
+      bytes += base_filter_.size_in_bytes();
     }
     return bytes;
   }
 
   bool applicable(bool unique, bool range_query, bool insert, bool multithread,
                   const std::string& ops_filename) const {
+    (void)insert;
+    (void)ops_filename;
     const std::string search_name = SearchClass::name();
     return unique && !range_query && !multithread && search_name != "LinearAVX";
   }
@@ -210,247 +333,249 @@ class HybridPGMLIPPM3 : public Competitor<KeyType, SearchClass> {
   std::vector<std::string> variants() const {
     std::vector<std::string> vec;
     vec.push_back(SearchClass::name());
-    const bool lipp_authoritative =
-        (strategy_ == Strategy::kM3WriteThrough ||
-         strategy_ == Strategy::kM3ImmediateLIPPFlush) &&
-        lipp_first_lookup_;
-    vec.push_back(strategy_name() + "_e" + std::to_string(pgm_error) +
-                  "_bps" + std::to_string(flush_bps_) +
-                  "_quota" + std::to_string(drain_quota_) +
-                  (lipp_first_lookup_ ? "_lippfirst" : "_pgmfirst") +
-                  (lipp_authoritative ? "_lippauth" : "") +
-                  (bloom_bits_per_key_ > 0
-                       ? "_bloom" + std::to_string(bloom_bits_per_key_)
-                       : "") +
-                  (global_bloom_bits_per_key_ > 0
-                       ? "_globalbloom" + std::to_string(global_bloom_bits_per_key_)
-                       : ""));
+    vec.push_back(variant_value());
     return vec;
   }
 
  private:
   using PGMType = PGMIndex<KeyType, SearchClass, pgm_error, 16>;
   using DynamicPGMType = DynamicPGMIndex<KeyType, uint64_t, SearchClass, PGMType>;
-  using DynamicPGMIterator = typename DynamicPGMType::iterator;
+  using BloomFilterType = typename std::conditional<
+      fast_bloom, hybrid_m3::FastPendingBloomFilter<KeyType>,
+      hybrid_m3::PendingBloomFilter<KeyType>>::type;
 
-  class DPGMBloomFilter {
-   public:
-    void reset(size_t expected_items, size_t bits_per_key) {
-      bits_per_key_ = bits_per_key;
-      if (bits_per_key_ == 0) {
-        clear();
-        return;
-      }
+  static constexpr bool uses_bloom() {
+    return mode != hybrid_m3::AttemptMode::kLazyFlush;
+  }
 
-      const size_t min_items = 64;
-      const size_t min_bits = 1024;
-      size_t target_bits = std::max(min_bits, std::max(expected_items, min_items) * bits_per_key_);
-      bit_count_ = 1;
-      while (bit_count_ < target_bits) {
-        bit_count_ <<= 1;
-      }
-      bit_mask_ = bit_count_ - 1;
-      bits_.assign((bit_count_ + 63) / 64, 0);
-      hash_count_ = std::max<size_t>(2, std::min<size_t>(4, (bits_per_key_ + 1) / 2));
+  static constexpr bool uses_base_bloom() {
+    return mode == hybrid_m3::AttemptMode::kDualBloomBaseGate;
+  }
+
+  static size_t publish_result(size_t value) {
+    // The course-recommended asm volatile sink in benchmark.h now consumes
+    // lookup results for every competitor, so M3 no longer needs a local
+    // per-lookup volatile sink here.
+    return value;
+  }
+
+  bool should_probe_pgm(const KeyType& key) const {
+    if (pending_count_ == 0) {
+      return false;
     }
-
-    void clear() {
-      bits_.clear();
-      bit_count_ = 0;
-      bit_mask_ = 0;
-      hash_count_ = 0;
-      bits_per_key_ = 0;
+    if constexpr (uses_bloom()) {
+      return pending_filter_.possibly_contains(key);
     }
+    return true;
+  }
 
-    bool enabled() const { return !bits_.empty(); }
-
-    void add(const KeyType& key) {
-      if (!enabled()) {
-        return;
+  size_t active_flush_bps() const {
+    if constexpr (mode != hybrid_m3::AttemptMode::kAdaptiveBloomGate) {
+      return flush_bps_;
+    } else {
+      const size_t observed = insert_count_ + lookup_count_;
+      if (observed < 4096) {
+        return balanced_flush_bps_;
       }
-      uint64_t h1 = mix(static_cast<uint64_t>(key));
-      uint64_t h2 = mix(h1 + 0x9e3779b97f4a7c15ULL);
-      h2 |= 1ULL;
-      for (size_t i = 0; i < hash_count_; ++i) {
-        const size_t bit = static_cast<size_t>(h1 + i * h2) & bit_mask_;
-        bits_[bit >> 6] |= 1ULL << (bit & 63);
+
+      const double insert_ratio =
+          static_cast<double>(insert_count_) / static_cast<double>(observed);
+      if (insert_ratio < 0.25) {
+        return read_heavy_flush_bps_;
       }
-    }
-
-    bool possibly_contains(const KeyType& key) const {
-      if (!enabled()) {
-        return true;
+      if (insert_ratio > 0.70) {
+        return insert_heavy_flush_bps_;
       }
-      uint64_t h1 = mix(static_cast<uint64_t>(key));
-      uint64_t h2 = mix(h1 + 0x9e3779b97f4a7c15ULL);
-      h2 |= 1ULL;
-      for (size_t i = 0; i < hash_count_; ++i) {
-        const size_t bit = static_cast<size_t>(h1 + i * h2) & bit_mask_;
-        if ((bits_[bit >> 6] & (1ULL << (bit & 63))) == 0) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    size_t size_in_bytes() const { return bits_.size() * sizeof(uint64_t); }
-
-   private:
-    static uint64_t mix(uint64_t x) {
-      x += 0x9e3779b97f4a7c15ULL;
-      x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-      x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-      return x ^ (x >> 31);
-    }
-
-    std::vector<uint64_t> bits_;
-    size_t bit_count_ = 0;
-    size_t bit_mask_ = 0;
-    size_t hash_count_ = 0;
-    size_t bits_per_key_ = 0;
-  };
-
-  enum class Strategy {
-    kM3DeferredNoFlush = 1,
-    kM3WriteThrough = 2,
-    kM3DoubleBuffer = 3,
-    kM3ImmediateLIPPFlush = 4,
-  };
-
-  static Strategy parse_strategy(int raw_strategy) {
-    switch (raw_strategy) {
-      case 1:
-        return Strategy::kM3DeferredNoFlush;
-      case 2:
-        return Strategy::kM3WriteThrough;
-      case 3:
-        return Strategy::kM3DoubleBuffer;
-      case 4:
-        return Strategy::kM3ImmediateLIPPFlush;
-      default:
-        return Strategy::kM3DoubleBuffer;
+      return balanced_flush_bps_;
     }
   }
 
-  std::string strategy_name() const {
-    switch (strategy_) {
-      case Strategy::kM3DeferredNoFlush:
-        return "m3_attempt1_deferred_no_flush";
-      case Strategy::kM3WriteThrough:
-        return "m3_attempt2_write_through";
-      case Strategy::kM3DoubleBuffer:
-        return "m3_attempt3_double_buffer";
-      case Strategy::kM3ImmediateLIPPFlush:
-        return "m3_attempt5_immediate_lipp_flush";
-    }
-    return "unknown";
-  }
-
-  static size_t lookup_pgm(const DynamicPGMType& pgm, const KeyType& lookup_key) {
-    auto pgm_it = pgm.find(lookup_key);
-    if (pgm_it != pgm.end()) {
-      return pgm_it->value();
-    }
-    return util::NOT_FOUND;
-  }
-
-  static size_t lookup_pgm_with_bloom(const DynamicPGMType& pgm,
-                                      const DPGMBloomFilter& bloom,
-                                      const KeyType& lookup_key) {
-    if (!bloom.possibly_contains(lookup_key)) {
-      return util::NOT_FOUND;
-    }
-    return lookup_pgm(pgm, lookup_key);
-  }
-
-  size_t lookup_lipp(const KeyType& lookup_key) const {
-    uint64_t value;
-    if (lipp_.find(lookup_key, value)) {
-      return value;
-    }
-    return util::NOT_FOUND;
-  }
-
-  void update_flush_threshold() {
+  size_t current_flush_threshold() const {
     const size_t denominator = 10000;
-    const size_t min_flush_batch = 64;
     const size_t effective_total = std::max<size_t>(1, total_count_);
-    flush_threshold_ = std::max<size_t>(
-        min_flush_batch, (effective_total * flush_bps_ + denominator - 1) / denominator);
+    const size_t bps = active_flush_bps();
+    return std::max<size_t>(1, (effective_total * bps + denominator - 1) /
+                                   denominator);
   }
 
-  void maybe_start_incremental_drain() {
-    if (draining_active_ || active_pending_count_ < flush_threshold_) {
+  void flush_to_lipp() {
+    if (pending_count_ == 0) {
       return;
     }
 
-    draining_pgm_ = std::move(active_pgm_);
-    draining_bloom_ = std::move(active_bloom_);
-    active_pgm_ = DynamicPGMType();
-    reset_active_bloom();
-    draining_active_ = true;
-    draining_count_ = active_pending_count_;
-    active_pending_count_ = 0;
-    draining_it_ = draining_pgm_.lower_bound(std::numeric_limits<KeyType>::lowest());
-  }
-
-  void drain_some_to_lipp(size_t quota) {
-    while (draining_active_ && draining_it_.has_value() &&
-           quota > 0 && *draining_it_ != draining_pgm_.end()) {
+    const KeyType min_key = std::numeric_limits<KeyType>::lowest();
+    for (auto it = pgm_.lower_bound(min_key); it != pgm_.end(); ++it) {
       uint64_t existing_value;
-      if (!lipp_.find((*draining_it_)->key(), existing_value)) {
-        lipp_.insert((*draining_it_)->key(), (*draining_it_)->value());
+      if (!lipp_.find(it->key(), existing_value)) {
+        lipp_.insert(it->key(), it->value());
       }
-      ++(*draining_it_);
-      --quota;
+      if constexpr (uses_base_bloom()) {
+        base_filter_.add(it->key());
+      }
     }
 
-    if (draining_active_ && (!draining_it_.has_value() || *draining_it_ == draining_pgm_.end())) {
-      draining_pgm_ = DynamicPGMType();
-      draining_bloom_.clear();
-      draining_active_ = false;
-      draining_count_ = 0;
-      draining_it_.reset();
-      maybe_start_incremental_drain();
+    pgm_ = DynamicPGMType();
+    pending_count_ = 0;
+    if constexpr (uses_bloom()) {
+      pending_filter_.reset(bloom_log_bits_, bloom_hashes_);
     }
   }
 
-  void reset_active_bloom() {
-    if (strategy_ == Strategy::kM3ImmediateLIPPFlush) {
-      active_bloom_.clear();
-      return;
-    }
-    active_bloom_.reset(flush_threshold_, bloom_bits_per_key_);
-  }
-
-  void reset_global_bloom(const std::vector<KeyValue<KeyType>>& data) {
-    global_bloom_.reset(data.size() + flush_threshold_, global_bloom_bits_per_key_);
-    if (!global_bloom_.enabled()) {
-      return;
-    }
-    for (const auto& item : data) {
-      global_bloom_.add(item.key);
+  std::string variant_value() const {
+    if constexpr (mode == hybrid_m3::AttemptMode::kLazyFlush) {
+      return "m3_attempt1_lazy_delta_e" + std::to_string(pgm_error) +
+             "_flush_bps" + std::to_string(flush_bps_);
+    } else if constexpr (mode == hybrid_m3::AttemptMode::kBloomGate) {
+      return "m3_attempt2_unchecked_bloom_delta_do_not_use_e" +
+             std::to_string(pgm_error) + "_flush_bps" +
+             std::to_string(flush_bps_) + "_bf_lg" +
+             std::to_string(bloom_log_bits_);
+    } else if constexpr (mode == hybrid_m3::AttemptMode::kBloomGateChecked) {
+      const std::string prefix =
+          fast_bloom ? "m3_attempt7_fast_bloom_delta_e"
+                     : "m3_attempt2_benchmark_consumed_bloom_delta_e";
+      return prefix +
+             std::to_string(pgm_error) + "_flush_bps" +
+             std::to_string(flush_bps_) + "_bf_lg" +
+             std::to_string(bloom_log_bits_) + "_hashes" +
+             std::to_string(bloom_hashes_);
+    } else if constexpr (mode == hybrid_m3::AttemptMode::kAdaptiveBloomGate) {
+      return "m3_attempt3_adaptive_bloom_e" + std::to_string(pgm_error) +
+             "_read_bps" + std::to_string(read_heavy_flush_bps_) +
+             "_bal_bps" + std::to_string(balanced_flush_bps_) +
+             "_ins_bps" + std::to_string(insert_heavy_flush_bps_) +
+             "_bf_lg" + std::to_string(bloom_log_bits_) + "_hashes" +
+             std::to_string(bloom_hashes_);
+    } else if constexpr (mode == hybrid_m3::AttemptMode::kLippFirstBloomGate) {
+      const std::string prefix =
+          fast_bloom ? "m3_attempt8_fast_lipp_first_bloom_delta_e"
+                     : "m3_attempt4_lipp_first_bloom_delta_e";
+      return prefix +
+             std::to_string(pgm_error) + "_flush_bps" +
+             std::to_string(flush_bps_) + "_bf_lg" +
+             std::to_string(bloom_log_bits_) + "_hashes" +
+             std::to_string(bloom_hashes_);
+    } else if constexpr (mode ==
+                         hybrid_m3::AttemptMode::kBenchmarkConsumedBloomGate) {
+      return "m3_attempt5_benchmark_consumed_bloom_delta_e" +
+             std::to_string(pgm_error) + "_flush_bps" +
+             std::to_string(flush_bps_) + "_bf_lg" +
+             std::to_string(bloom_log_bits_) + "_hashes" +
+             std::to_string(bloom_hashes_);
+    } else {
+      return "m3_attempt6_dual_bloom_base_gate_e" +
+             std::to_string(pgm_error) + "_flush_bps" +
+             std::to_string(flush_bps_) + "_pending_bf_lg" +
+             std::to_string(bloom_log_bits_) + "_pending_hashes" +
+             std::to_string(bloom_hashes_) + "_base_bf_lg" +
+             std::to_string(base_bloom_log_bits_) + "_base_hashes" +
+             std::to_string(base_bloom_hashes_);
     }
   }
 
   LIPP<KeyType, uint64_t> lipp_;
-  DynamicPGMType active_pgm_;
-  DynamicPGMType draining_pgm_;
-  DPGMBloomFilter active_bloom_;
-  DPGMBloomFilter draining_bloom_;
-  DPGMBloomFilter global_bloom_;
-  std::optional<DynamicPGMIterator> draining_it_;
-  Strategy strategy_ = Strategy::kM3DoubleBuffer;
-  size_t flush_bps_ = 500;
-  size_t flush_threshold_ = 1;
-  size_t drain_quota_ = 64;
-  size_t bloom_bits_per_key_ = 0;
-  size_t global_bloom_bits_per_key_ = 0;
-  size_t active_pending_count_ = 0;
-  size_t draining_count_ = 0;
+  DynamicPGMType pgm_;
+  BloomFilterType pending_filter_;
+  BloomFilterType base_filter_;
+
+  size_t flush_bps_ = 5000;
+  size_t read_heavy_flush_bps_ = 5000;
+  size_t balanced_flush_bps_ = 10000;
+  size_t insert_heavy_flush_bps_ = 30000;
+  size_t bloom_log_bits_ = 25;
+  size_t bloom_hashes_ = 2;
+  size_t base_bloom_log_bits_ = 30;
+  size_t base_bloom_hashes_ = 1;
+  size_t pending_count_ = 0;
   size_t total_count_ = 0;
-  bool draining_active_ = false;
-  bool lipp_first_lookup_ = false;
+  mutable size_t insert_count_ = 0;
+  mutable size_t lookup_count_ = 0;
 };
+
+// Attempt 1: simple lazy flushing. This intentionally mirrors the milestone 2
+// shape but keeps a much larger delta before migration, so it is a clean
+// baseline for measuring how much synchronous flushing was hurting.
+template <class KeyType, class SearchClass, size_t pgm_error>
+using HybridPGMLIPPM3Attempt1Lazy =
+    HybridPGMLIPPM3Core<KeyType, SearchClass, pgm_error,
+                        hybrid_m3::AttemptMode::kLazyFlush>;
+
+// Historical Attempt 2 (disabled): Bloom-gated DPGM lookup without an internal
+// observable use of lookup results.
+//
+// Do not benchmark or report this variant. Under the assignment's --through
+// mode, the benchmark loop ignores EqualityLookup's return value. For this
+// Bloom-gated variant, the optimizer can inline enough code to remove much of
+// the actual lookup work, producing bogus 40+ Mops/s rows on lookup-heavy
+// traces. Correctness was fine when verified separately; the reported
+// throughput was the invalid part.
+//
+// template <class KeyType, class SearchClass, size_t pgm_error>
+// using HybridPGMLIPPM3Attempt2Bloom =
+//     HybridPGMLIPPM3Core<KeyType, SearchClass, pgm_error,
+//                         hybrid_m3::AttemptMode::kBloomGate>;
+
+// Valid Attempt 2 after the benchmark.h fix: same Bloom-gated hybrid strategy
+// as the originally promising Attempt 2, but without the old per-competitor
+// volatile sink. benchmark.h now consumes lookup results globally with inline
+// asm, so this can keep the fast path lean while remaining fair.
+template <class KeyType, class SearchClass, size_t pgm_error>
+using HybridPGMLIPPM3Attempt2CheckedBloom =
+    HybridPGMLIPPM3Core<KeyType, SearchClass, pgm_error,
+                        hybrid_m3::AttemptMode::kBloomGateChecked>;
+
+// Attempt 3: adaptive Bloom-gated delta. The same code path is used for every
+// workload; only thresholds change from observed insert/read mix.
+template <class KeyType, class SearchClass, size_t pgm_error>
+using HybridPGMLIPPM3Attempt3Adaptive =
+    HybridPGMLIPPM3Core<KeyType, SearchClass, pgm_error,
+                        hybrid_m3::AttemptMode::kAdaptiveBloomGate>;
+
+// Attempt 4: LIPP-first Bloom-gated delta. This is the read-heavy candidate:
+// base-data positive lookups return from LIPP immediately, while negative
+// lookups and rare inserted-key positives consult the Bloom gate before probing
+// the DPGM delta. This saves Bloom probes on the common positive-base path.
+template <class KeyType, class SearchClass, size_t pgm_error>
+using HybridPGMLIPPM3Attempt4LippFirstBloom =
+    HybridPGMLIPPM3Core<KeyType, SearchClass, pgm_error,
+                        hybrid_m3::AttemptMode::kLippFirstBloomGate>;
+
+// Attempt 5: benchmark-consumed Bloom-gated delta. This is the original
+// promising Bloom-first shape, but labeled separately from the invalid
+// historical rows. It relies on benchmark.h consuming EqualityLookup and
+// RangeQuery return values via inline asm, so it does not need the extra
+// per-lookup volatile sink used by checked Attempt 2.
+template <class KeyType, class SearchClass, size_t pgm_error>
+using HybridPGMLIPPM3Attempt5BenchmarkConsumedBloom =
+    HybridPGMLIPPM3Core<KeyType, SearchClass, pgm_error,
+                        hybrid_m3::AttemptMode::kBenchmarkConsumedBloomGate>;
+
+// Attempt 6: dual-Bloom read-heavy candidate. Inserts still go to the DPGM
+// delta and are recorded in the pending Bloom filter. Bulk-loaded LIPP keys are
+// also recorded in a larger base Bloom filter. Lookup probes DPGM only when the
+// pending filter says it might be needed, then probes LIPP only when the base
+// filter says the key might be in the bulk-loaded base. The goal is to skip
+// expensive LIPP misses for negative read-heavy lookups without ever using the
+// Bloom filters as the source of truth.
+template <class KeyType, class SearchClass, size_t pgm_error>
+using HybridPGMLIPPM3Attempt6DualBloomBaseGate =
+    HybridPGMLIPPM3Core<KeyType, SearchClass, pgm_error,
+                        hybrid_m3::AttemptMode::kDualBloomBaseGate>;
+
+// Attempt 7: fast-hash Bloom-first delta. This keeps the insert-heavy Attempt 2
+// lookup order, but makes Bloom updates cheaper by using a single lightweight
+// mix to derive all bit positions. It is a probe for whether Bloom CPU cost, not
+// false positives, is limiting the insert-heavy strategy.
+template <class KeyType, class SearchClass, size_t pgm_error>
+using HybridPGMLIPPM3Attempt7FastBloom =
+    HybridPGMLIPPM3Core<KeyType, SearchClass, pgm_error,
+                        hybrid_m3::AttemptMode::kBloomGateChecked, true>;
+
+// Attempt 8: fast-hash LIPP-first Bloom gate. This is the read-heavy counterpart
+// to Attempt 7 and preserves the successful Attempt 4 lookup order.
+template <class KeyType, class SearchClass, size_t pgm_error>
+using HybridPGMLIPPM3Attempt8FastLippFirstBloom =
+    HybridPGMLIPPM3Core<KeyType, SearchClass, pgm_error,
+                        hybrid_m3::AttemptMode::kLippFirstBloomGate, true>;
 
 #endif  // TLI_HYBRID_PGM_LIPP_M3_H

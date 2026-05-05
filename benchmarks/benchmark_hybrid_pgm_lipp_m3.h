@@ -4,7 +4,8 @@
 
 template <typename Searcher>
 void benchmark_64_hybrid_pgm_lipp_m3(tli::Benchmark<uint64_t>& benchmark,
-                                     bool pareto, const std::vector<int>& params);
+                                     bool pareto,
+                                     const std::vector<int>& params);
 
 template <int record>
 void benchmark_64_hybrid_pgm_lipp_m3(tli::Benchmark<uint64_t>& benchmark,

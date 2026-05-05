@@ -18,3 +18,9 @@ results/
 
 analysis_results/
 *.png
+__pycache__/
+*.pyc
+
+old_results/*
+build_compute/*
+build_m3/*

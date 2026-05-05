@@ -22,7 +22,6 @@ INDEXES=(
     DynamicPGM
     LIPP
     HYBRID
-    HYBRID_M3
 )
 
 WORKLOAD_RATIOS=(
@@ -62,11 +61,37 @@ function execute_milestone3_uint64_100m() {
         --through --csv --only "$index" -r "$REPEATS"
 }
 
+function execute_milestone3_hybrid_uint64_100m() {
+    local dataset=$1
+    local ratio=$2
+
+    # Final Milestone 3 uses exactly two strategies, selected only by workload:
+    # - 10% insert / read-heavy: Attempt 4, LIPP-first Bloom-gated DPGM delta.
+    #   Three-repeat follow-up probes on della-h14n5 favored bf_lg22 over the
+    #   larger bf_lg24 candidate, so keep the smaller filter as the final
+    #   workload-level choice.
+    # - 90% insert / insert-heavy: Attempt 2, Bloom-first DPGM delta. The old
+    #   per-competitor volatile sink is gone because benchmark.h now consumes
+    #   lookup results globally with asm volatile.
+    local params
+    if [ "$ratio" = "0.100000" ]; then
+        params="4,1024,5000,22,2"
+    else
+        params="2,512,5000,25,2"
+    fi
+
+    echo "Executing milestone 3 final hybrid: dataset=${dataset}, insert_ratio=${ratio}, params=${params}"
+    "$BENCHMARK" "./data/${dataset}" \
+        "./data/${dataset}_ops_2M_0.000000rq_0.500000nl_${ratio}i_0m_mix" \
+        --through --csv --only HYBRID_M3 -r "$REPEATS" --params="$params"
+}
+
 for dataset in "${DATASETS[@]}"; do
     for ratio in "${WORKLOAD_RATIOS[@]}"; do
         for index in "${INDEXES[@]}"; do
             execute_milestone3_uint64_100m "$dataset" "$ratio" "$index"
         done
+        execute_milestone3_hybrid_uint64_100m "$dataset" "$ratio"
     done
 done
 
